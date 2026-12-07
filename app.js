@@ -1,5 +1,6 @@
 // Visitas Dénia: centro de negocio. Hoy, semana (con arrastre), negocios por etapa y categoría, apuntar desde Maps y manual.
-// Datos en Supabase (tablas prospectos y plan, solo tu cuenta por RLS). Sin conexión se usa la copia de localStorage
+// Tareas propias: las fijas (gimnasio, curso…) viven en la tabla rutina; las de una sola semana, en el plan de esa semana.
+// Datos en Supabase (tablas prospectos, plan y rutina, solo tu cuenta por RLS). Sin conexión se usa la copia de localStorage
 // y las escrituras pendientes se guardan en una cola que se envía al volver la conexión.
 
 const SUPABASE_URL = "https://rnbvfujxvkaulvsxlizq.supabase.co";
@@ -29,6 +30,16 @@ const CATEGORIAS = [
 ];
 const MOTIVOS = ["Sin web", "Web antigua o mala", "Solo Instagram", "Buenas reseñas", "Buen producto", "Buenas fotos"];
 const ZONAS = ["Dénia", "Les Marines (Dénia)", "Beniarbeig", "Xàbia", "Pedreguer", "Ondara", "El Verger", "Els Poblets", "Gata de Gorgos"];
+// Rutina de partida, por si la tabla rutina aún no se ha podido leer nunca en este móvil.
+const RUTINA_INICIAL = [
+  { id: "curso", txt: "Curso · Xàbia", dias: [0, 1, 2, 3, 4], ini: 1020, fin: 1260, semanas: "todas" },
+  { id: "gym-a", txt: "Gimnasio", dias: [1, 2, 4, 5], ini: 510, fin: 585, semanas: "A" },
+  { id: "gym-b", txt: "Gimnasio", dias: [0, 1, 3, 4], ini: 510, fin: 585, semanas: "B" },
+  { id: "vuelta-valencia", txt: "Vuelta de Valencia", dias: [0], ini: 750, fin: 810, semanas: "A" },
+  { id: "salida-valencia", txt: "Salida a Valencia", dias: [4], ini: 1290, fin: 1350, semanas: "B" },
+  { id: "finde-valencia", txt: "Fin de semana en Valencia", dias: [5, 6], ini: START, fin: END, semanas: "B" }
+];
+const REPETIR = [["semana", "Solo esta semana"], ["todas", "Todas las semanas"], ["A", "Solo semanas A"], ["B", "Solo semanas B"]];
 const CLAVE_CACHE = "visitas.cache.v1";
 const CLAVE_COLA = "visitas.cola.v1";
 
@@ -40,6 +51,8 @@ const st = {
   prospectos: [],
   docs: [],              // manual de ventas: método común y dossier de cada negocio (solo lectura)
   planes: {},           // clave de semana (YYYY-MM-DD del lunes) -> { placements, invertida }
+  rutina: null,          // tareas fijas de cada semana; null = nunca leídas
+  desde: "semana",       // vista a la que se vuelve al cerrar una tarea
   cola: [],              // escrituras pendientes de enviar
   lunes: lunesDe(new Date()),
   diaSel: (new Date().getDay() + 6) % 7, // día visible en Semana cuando la pantalla es estrecha
@@ -127,18 +140,24 @@ function paridad(l = st.lunes) {
   return planDe(l).invertida ? 1 - auto : auto;
 }
 
-// Bloques fijos de cada semana: curso, gimnasio, viajes.
-function bloques(par) {
-  const b = [];
-  for (let d = 0; d < 5; d++) b.push({ dia: d, ini: 1020, fin: 1260, txt: "Curso · Xàbia", fijo: true });
-  const gym = par === 0 ? [1, 2, 4, 5] : [0, 1, 3, 4];
-  gym.forEach(d => b.push({ dia: d, ini: 510, fin: 585, txt: "Gimnasio", fijo: true }));
-  if (par === 0) {
-    b.push({ dia: 0, ini: 750, fin: 810, txt: "Vuelta de Valencia", fijo: true });
-  } else {
-    b.push({ dia: 4, ini: 1290, fin: 1350, txt: "Salida a Valencia", fijo: true });
-    b.push({ dia: 5, ini: START, fin: END, txt: "Fin de semana en Valencia", fijo: true });
-    b.push({ dia: 6, ini: START, fin: END, txt: "Fin de semana en Valencia", fijo: true });
+// El plan de una semana mezcla visitas (sin tipo), tareas de esa semana (tipo "tarea")
+// y bloques de la rutina quitados solo esa semana (tipo "omitir").
+const visitasDe = plan => plan.placements.filter(x => !x.tipo);
+const rutina = () => st.rutina || RUTINA_INICIAL;
+const nuevoId = () => Math.random().toString(36).slice(2, 10);
+
+// Bloques fijos de una semana: la rutina que toca (A, B o todas) menos lo quitado, más las tareas de esa semana.
+function bloques(l = st.lunes) {
+  const par = paridad(l), plan = planDe(l), k = clave(l), b = [];
+  const quitados = new Set(plan.placements.filter(x => x.tipo === "omitir").map(x => `${x.rutina}:${x.dia}`));
+  for (const r of rutina()) {
+    if ((r.semanas === "A" && par !== 0) || (r.semanas === "B" && par !== 1)) continue;
+    for (const dia of r.dias || []) {
+      if (!quitados.has(`${r.id}:${dia}`)) b.push({ dia, ini: r.ini, fin: r.fin, txt: r.txt, fijo: true, ref: `${k}/r/${r.id}/${dia}` });
+    }
+  }
+  for (const t of plan.placements) {
+    if (t.tipo === "tarea") b.push({ dia: t.dia, ini: t.inicio, fin: t.inicio + t.duracion, txt: t.txt, fijo: true, puntual: true, ref: `${k}/t/${t.id}` });
   }
   return b;
 }
@@ -183,8 +202,8 @@ function pendientes() {
 }
 
 function conflicto(dia, ini, fin) {
-  for (const b of bloques(paridad())) if (b.dia === dia && b.ini < fin && ini < b.fin) return b.txt;
-  for (const p of planDe().placements) {
+  for (const b of bloques()) if (b.dia === dia && b.ini < fin && ini < b.fin) return b.txt;
+  for (const p of visitasDe(planDe())) {
     if (p.dia === dia && p.inicio < fin && ini < p.inicio + p.duracion) return (prospecto(p.prospectoId) || {}).nombre || "otro negocio";
   }
   return null;
@@ -193,12 +212,12 @@ function conflicto(dia, ini, fin) {
 // ---------- Persistencia local y cola de escrituras ----------
 
 function guardarCache() {
-  try { localStorage.setItem(CLAVE_CACHE, JSON.stringify({ prospectos: st.prospectos, planes: st.planes, docs: st.docs })); } catch (e) { /* sin almacenamiento */ }
+  try { localStorage.setItem(CLAVE_CACHE, JSON.stringify({ prospectos: st.prospectos, planes: st.planes, docs: st.docs, rutina: st.rutina })); } catch (e) { /* sin almacenamiento */ }
 }
 function cargarCache() {
   try {
     const c = JSON.parse(localStorage.getItem(CLAVE_CACHE) || "null");
-    if (c) { st.prospectos = c.prospectos || []; st.planes = c.planes || {}; st.docs = c.docs || []; }
+    if (c) { st.prospectos = c.prospectos || []; st.planes = c.planes || {}; st.docs = c.docs || []; st.rutina = c.rutina || null; }
   } catch (e) { /* caché corrupta: se ignora */ }
   try { st.cola = JSON.parse(localStorage.getItem(CLAVE_COLA) || "[]"); } catch (e) { st.cola = []; }
 }
@@ -223,10 +242,11 @@ async function vaciarCola() {
       const op = st.cola[0];
       const ahora = new Date().toISOString();
       // upsert para que los negocios apuntados sin conexión se creen al volver la red.
-      const { error } = op.tipo === "prospecto"
+      const tabla = op.tipo === "rutina" ? "rutina" : "prospectos";
+      const { error } = op.tipo === "prospecto" || op.tipo === "rutina"
         ? (op.borrar
-          ? await sb.from("prospectos").delete().eq("id", op.id)
-          : await sb.from("prospectos").upsert({ id: op.id, data: op.data, updated_at: ahora }))
+          ? await sb.from(tabla).delete().eq("id", op.id)
+          : await sb.from(tabla).upsert({ id: op.id, data: op.data, updated_at: ahora }))
         : await sb.from("plan").upsert({ semana: op.semana, placements: op.placements, invertida: op.invertida, updated_at: ahora });
       // Se avisa una vez; el chip "sin sincronizar" de cada vista recuerda lo pendiente.
       if (error) { if (!errorAvisado) aviso("No se pudo guardar; se reintentará al volver la conexión."); errorAvisado = true; break; }
@@ -249,6 +269,16 @@ async function cargarDatos() {
   // Los documentos se editan en los .md del ordenador; si fallan, se queda la copia guardada.
   const docs = await sb.from("documentos").select("id,data,updated_at");
   if (!docs.error) st.docs = docs.data.map(r => ({ id: r.id, ...r.data, actualizado: r.updated_at }));
+  // La rutina leída, con los cambios aún sin enviar encima.
+  const ru = await sb.from("rutina").select("id,data");
+  if (!ru.error) {
+    st.rutina = ru.data.map(r => ({ id: r.id, ...r.data }));
+    for (const op of st.cola) {
+      if (op.tipo !== "rutina") continue;
+      st.rutina = st.rutina.filter(r => r.id !== op.id);
+      if (!op.borrar) st.rutina.push({ id: op.id, ...op.data });
+    }
+  }
   await cargarPlan(st.lunes);
   guardarCache();
 }
@@ -293,6 +323,20 @@ function borrarProspecto(id) {
   encolar({ tipo: "prospecto", clave: id, id, borrar: true });
 }
 
+function guardarRutina(r) {
+  st.rutina = rutina().filter(x => x.id !== r.id).concat(r);
+  const data = { ...r };
+  delete data.id;
+  guardarCache();
+  encolar({ tipo: "rutina", clave: r.id, id: r.id, data });
+}
+
+function borrarRutina(id) {
+  st.rutina = rutina().filter(x => x.id !== id);
+  guardarCache();
+  encolar({ tipo: "rutina", clave: id, id, borrar: true });
+}
+
 function guardarPlan(lista, invertida = planDe().invertida) {
   const k = clave(st.lunes);
   st.planes[k] = { placements: lista, invertida };
@@ -328,7 +372,8 @@ function render() {
   const vista = `${r.vista}/${r.id || ""}`;
   app.classList.toggle("entra", vista !== vistaAnterior);
   vistaAnterior = vista;
-  const actual = r.vista === "negocio" || r.vista === "captar" ? "negocios" : r.vista === "doc" ? "manual" : r.vista;
+  if (r.vista === "hoy" || r.vista === "semana") st.desde = r.vista;
+  const actual = r.vista === "negocio" || r.vista === "captar" ? "negocios" : r.vista === "doc" ? "manual" : r.vista === "tarea" ? st.desde : r.vista;
   tabs.querySelectorAll("button").forEach(b => {
     if (b.dataset.ir === actual) b.setAttribute("aria-current", "page");
     else b.removeAttribute("aria-current");
@@ -342,12 +387,13 @@ function render() {
   else if (r.vista === "negocio") renderNegocio(r.id);
   else if (r.vista === "manual") renderManual();
   else if (r.vista === "doc") renderDoc(r.id);
+  else if (r.vista === "tarea") renderTarea(r.resto);
   else renderHoy();
 }
 
 function ruta() {
-  const [vista, id] = location.hash.replace(/^#\/?/, "").split("/");
-  return { vista: vista || "hoy", id };
+  const [vista, ...resto] = location.hash.replace(/^#\/?/, "").split("/");
+  return { vista: vista || "hoy", id: resto[0], resto };
 }
 
 function renderLogin() {
@@ -376,8 +422,8 @@ function renderHoy() {
   if (clave(lun) !== clave(st.lunes)) { st.lunes = lun; cargarPlan(lun).then(render).catch(() => {}); }
   const par = paridad(), dia = (ahora.getDay() + 6) % 7, min = ahora.getHours() * 60 + ahora.getMinutes();
   const items = [
-    ...bloques(par).filter(b => b.dia === dia).map(b => ({ ini: b.ini, fin: b.fin, txt: b.txt, fijo: true })),
-    ...planDe().placements.filter(p => p.dia === dia).map(p => ({ ini: p.inicio, fin: p.inicio + p.duracion, id: p.prospectoId, fijo: false }))
+    ...bloques().filter(b => b.dia === dia),
+    ...visitasDe(planDe()).filter(p => p.dia === dia).map(p => ({ ini: p.inicio, fin: p.inicio + p.duracion, id: p.prospectoId, fijo: false }))
   ].sort((a, b) => a.ini - b.ini);
   const siguiente = items.find(i => i.fin > min);
   const visitas = items.filter(i => !i.fijo);
@@ -387,7 +433,7 @@ function renderHoy() {
     const clases = ["tarjeta", i.fijo ? "fijo" : "visita", i.fin <= min ? "pasado" : "", i === siguiente ? "siguiente" : ""].join(" ");
     const hora = `<time>${fmt(i.ini)}</time>`;
     const etiqueta = i === siguiente ? `<p class="etiqueta">${i.ini <= min ? "En curso" : "Siguiente"}</p>` : "";
-    if (i.fijo) return `<li class="fila-hora">${hora}<div class="${clases}">${etiqueta}<h2>${esc(i.txt)}</h2><p class="meta">${fmt(i.ini)}–${fmt(i.fin)}</p></div></li>`;
+    if (i.fijo) return `<li class="fila-hora">${hora}<a class="${clases}" href="#tarea/${i.ref}">${etiqueta}<h2>${esc(i.txt)}</h2><p class="meta">${fmt(i.ini)}–${fmt(i.fin)}${i.puntual ? " · solo esta semana" : ""}</p></a></li>`;
     const p = prospecto(i.id);
     if (!p) return "";
     const e = estado(p, dia, i.ini);
@@ -434,7 +480,7 @@ function renderHoy() {
     <header class="hoy-cab">
       <p class="kicker">${DIAS[dia]} ${ahora.getDate()} ${MESES[ahora.getMonth()]}</p>
       <h1>Hoy</h1>
-      <div class="hoy-meta"><span class="chip-semana">Semana ${par === 0 ? "A" : "B"}</span><span class="muted">${resumen}</span>${pendientes()}</div>
+      <div class="hoy-meta"><span class="chip-semana">Semana ${par === 0 ? "A" : "B"}</span><span class="muted">${resumen}</span>${pendientes()}<a class="enlace" href="#tarea/${clave(lun)}/nueva/${dia}">Añadir tarea</a></div>
     </header>
     ${cuerpo}
     ${vacio}
@@ -461,7 +507,7 @@ function renderSemana() {
   const dias = unDia ? [st.diaSel] : [0, 1, 2, 3, 4, 5, 6];
   const tira = unDia ? `<div class="tira-dias" role="tablist" aria-label="Día">${[0, 1, 2, 3, 4, 5, 6].map(d => {
     const f = new Date(l.getFullYear(), l.getMonth(), l.getDate() + d);
-    const puntos = plan.placements.filter(x => x.dia === d)
+    const puntos = visitasDe(plan).filter(x => x.dia === d)
       .map(x => `<i class="${estado(prospecto(x.prospectoId), d, x.inicio).ok ? "ok" : "no"}"></i>`).join("");
     return `<button type="button" role="tab" class="dia${d === hoy ? " hoy" : ""}" data-accion="dia" data-dia="${d}" aria-selected="${d === st.diaSel}">
       <small>${LETRA[d]}</small><b>${f.getDate()}</b><span class="puntos">${puntos}</span></button>`;
@@ -485,10 +531,10 @@ function renderSemana() {
   for (const d of dias) {
     tablero += `<div class="col${st.seleccion ? " objetivo" : ""}${d === hoy ? " hoy" : ""}" data-dia="${d}" style="height:${alto}px">`;
     if (d === hoy && ahora >= START && ahora < END) tablero += `<div class="ahora" style="top:${topDe(ahora)}px" aria-hidden="true"></div>`;
-    for (const b of bloques(par).filter(x => x.dia === d)) {
-      tablero += `<div class="bloque fijo" style="top:${topDe(b.ini)}px;height:${altoDe(b.fin - b.ini)}px"><strong>${esc(b.txt)}</strong><span>${fmt(b.ini)}–${fmt(b.fin)}</span></div>`;
+    for (const b of bloques().filter(x => x.dia === d)) {
+      tablero += `<a class="bloque fijo${b.puntual ? " puntual" : ""}" href="#tarea/${b.ref}" style="top:${topDe(b.ini)}px;height:${altoDe(b.fin - b.ini)}px" aria-label="Cambiar ${esc(b.txt)}"><strong>${esc(b.txt)}</strong><span>${fmt(b.ini)}–${fmt(b.fin)}</span></a>`;
     }
-    for (const p of plan.placements.filter(x => x.dia === d)) {
+    for (const p of visitasDe(plan).filter(x => x.dia === d)) {
       const pr = prospecto(p.prospectoId);
       if (!pr) continue;
       const e = estado(pr, d, p.inicio);
@@ -500,10 +546,11 @@ function renderSemana() {
   }
 
   const sel = st.seleccion && prospecto(st.seleccion);
+  const quitados = quitadosSinCambio(plan).length;
   const barraSel = sel
     ? `<div class="seleccion-bar" role="status"><span>Colocando <b>${esc(sel.nombre)}</b>. Toca un hueco${unDia ? " de este día" : ""}.</span><button type="button" class="boton pequeno" data-accion="cancelar-sel">Cancelar</button></div>`
     : "";
-  const ayuda = !sel && !plan.placements.length ? `<p class="ayuda">Toca un negocio y después un hueco${unDia ? "" : ", o arrástralo"}.</p>` : "";
+  const ayuda = !sel && !visitasDe(plan).length ? `<p class="ayuda">Toca un negocio y después un hueco${unDia ? "" : ", o arrástralo"}.</p>` : "";
 
   app.innerHTML = `
     <div class="semana-bar">
@@ -517,6 +564,8 @@ function renderSemana() {
     <div class="semana-opciones">
       ${actual ? "" : '<button type="button" class="enlace" data-accion="semana-hoy">Ir a esta semana</button>'}
       <button type="button" class="enlace" data-accion="invertir">${plan.invertida ? `Volver a semana ${otra}` : `Usar semana ${otra}`}</button>
+      <a class="enlace" href="#tarea/${clave(l)}/nueva/${unDia ? st.diaSel : Math.max(hoy, 0)}">Añadir tarea</a>
+      ${quitados ? `<button type="button" class="enlace" data-accion="recuperar-rutina">Recuperar ${quitados} bloque${quitados > 1 ? "s" : ""} quitado${quitados > 1 ? "s" : ""}</button>` : ""}
       ${pendientes()}
     </div>
     ${ayuda}
@@ -773,6 +822,154 @@ function guardarCaptado(form) {
   location.hash = "#negocio/" + p.id;
 }
 
+// ---------- Tareas propias: nuevas, cambiar la hora, quitar ----------
+
+const aMin = v => { const m = String(v || "").match(/^(\d{1,2}):(\d{2})/); return m ? +m[1] * 60 + +m[2] : NaN; };
+const lunesDeClave = k => { const d = new Date(k + "T12:00"); return isNaN(d) ? lunesDe(new Date()) : lunesDe(d); };
+const fechaDia = (l, d) => { const f = new Date(l.getFullYear(), l.getMonth(), l.getDate() + d); return `${DIAS[d].toLowerCase()} ${f.getDate()} ${MESES[f.getMonth()]}`; };
+// Bloques de la rutina quitados esta semana sin una tarea que los sustituya.
+const quitadosSinCambio = plan => plan.placements.filter(x => x.tipo === "omitir" &&
+  !plan.placements.some(t => t.tipo === "tarea" && t.reemplaza && t.reemplaza.rutina === x.rutina && t.reemplaza.dia === x.dia));
+
+function chipsDias(nombre, tipo, marcados) {
+  return `<div class="opciones">${DIAS.map((t, d) => {
+    const m = marcados.indexOf(d) >= 0;
+    return `<label class="filtro${m ? " marcado" : ""}"><input type="${tipo}" name="${nombre}" value="${d}"${m ? " checked" : ""}>${t.slice(0, 3)}</label>`;
+  }).join("")}</div>`;
+}
+function chipsOpciones(nombre, opciones, marcada) {
+  return `<div class="opciones">${opciones.map(([v, t]) =>
+    `<label class="filtro${v === marcada ? " marcado" : ""}"><input type="radio" name="${nombre}" value="${v}"${v === marcada ? " checked" : ""}>${t}</label>`).join("")}</div>`;
+}
+
+// Ruta: #tarea/<lunes>/nueva/<día>, #tarea/<lunes>/r/<id de rutina>/<día> o #tarea/<lunes>/t/<id de tarea>.
+function renderTarea(resto) {
+  if (document.getElementById("form-tarea")) return; // no borrar lo que se está escribiendo
+  const [k, tipo, id, diaTxt] = resto;
+  const l = lunesDeClave(k);
+  if (clave(l) !== clave(st.lunes)) { st.lunes = l; cargarPlan(l).catch(() => {}); }
+  const par = paridad(l), plan = planDe(l);
+  const r = tipo === "r" ? rutina().find(x => x.id === id) : null;
+  const t = tipo === "t" ? plan.placements.find(x => x.id === id && x.tipo === "tarea") : null;
+  const volver = `<a class="atras" href="#${st.desde}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>${st.desde === "hoy" ? "Hoy" : "Semana"}</a>`;
+  if ((tipo === "r" && !r) || (tipo === "t" && !t)) { app.innerHTML = `${volver}<p class="vacio">Esta tarea ya no existe.</p>`; return; }
+  const dia = tipo === "t" ? t.dia : Math.min(6, Math.max(0, +(tipo === "nueva" ? id : diaTxt) || 0));
+  const base = r ? { txt: r.txt, ini: r.ini, fin: r.fin } : t ? { txt: t.txt, ini: t.inicio, fin: t.inicio + t.duracion } : { txt: "", ini: 600, fin: 660 };
+  const dom = new Date(l.getFullYear(), l.getMonth(), l.getDate() + 6);
+  const titulo = tipo === "nueva" ? "Nueva tarea" : `Cambiar ${base.txt}`;
+  const cuandoR = r ? (r.semanas === "todas" ? "todas las semanas" : `las semanas ${r.semanas}`) : "";
+  let campos = "";
+  if (tipo === "nueva") {
+    campos = `<fieldset><legend>Días</legend>${chipsDias("dia", "checkbox", [dia])}</fieldset>
+      <fieldset><legend>Repetir</legend>${chipsOpciones("repetir", REPETIR, "semana")}</fieldset>`;
+  } else if (r) {
+    campos = `<fieldset><legend>Qué cambias</legend>${chipsOpciones("alcance", [["dia", `Solo el ${fechaDia(l, dia)}`], ["siempre", "Todas las semanas"]], "dia")}</fieldset>
+      <div id="solo-siempre" class="solo-siempre" hidden>
+        <fieldset><legend>Días</legend>${chipsDias("dia", "checkbox", r.dias || [])}</fieldset>
+        <fieldset><legend>Qué semanas</legend>${chipsOpciones("semanas", REPETIR.slice(1), r.semanas || "todas")}</fieldset>
+      </div>`;
+  } else {
+    campos = `<fieldset><legend>Día</legend>${chipsDias("dia", "radio", [t.dia])}</fieldset>`;
+  }
+  const quitar = r
+    ? `<button type="button" class="enlace peligro" data-accion="tarea-quitar" data-modo="dia">Quitar solo el ${fechaDia(l, dia)}</button>
+       <button type="button" class="enlace peligro" data-accion="tarea-quitar" data-modo="siempre">Quitar de todas las semanas</button>`
+    : t ? `<button type="button" class="enlace peligro" data-accion="tarea-quitar" data-modo="tarea">${t.reemplaza ? "Deshacer el cambio: vuelve el horario de siempre" : "Borrar tarea"}</button>` : "";
+  app.innerHTML = `
+    ${volver}
+    <header class="ficha-cab">
+      <p class="kicker">Semana ${par === 0 ? "A" : "B"} · ${l.getDate()} ${MESES[l.getMonth()]} – ${dom.getDate()} ${MESES[dom.getMonth()]}</p>
+      <h1>${esc(titulo)}</h1>
+      ${r ? `<p class="muted">Se repite ${cuandoR}: ${(r.dias || []).map(d => DIAS[d].slice(0, 3).toLowerCase()).join(", ")}.</p>` : ""}
+      ${t ? `<p class="muted">${t.reemplaza ? "Cambio solo para esta semana." : "Solo esta semana."}</p>` : ""}
+    </header>
+    <form class="ficha captar tarea" id="form-tarea" novalidate data-semana="${clave(l)}" data-tipo="${esc(tipo)}" data-id="${esc(id || "")}" data-dia="${dia}">
+      <section class="panel">
+        <label>Qué<input type="text" name="txt" id="tarea-txt" required autocomplete="off" value="${esc(base.txt)}" placeholder="Visitar a la abuela, limpiar el baño…" enterkeyhint="done"></label>
+        <div class="horas-tarea">
+          <label>Desde<input type="time" name="ini" value="${fmt(base.ini)}" min="07:00" max="23:00" step="300"></label>
+          <label>Hasta<input type="time" name="fin" value="${fmt(base.fin)}" min="07:00" max="23:00" step="300"></label>
+        </div>
+        ${campos}
+      </section>
+      <button type="submit" class="enlace-boton">Guardar</button>
+      ${quitar ? `<div class="tarea-quitar">${quitar}</div>` : ""}
+    </form>`;
+  if (tipo === "nueva") document.getElementById("tarea-txt").focus();
+}
+
+// Aviso si la tarea, ya guardada, pisa una visita u otro bloque fijo de la semana que se ve.
+function choque(dias, ini, fin, txt) {
+  const v = visitasDe(planDe()).find(p => dias.indexOf(p.dia) >= 0 && p.inicio < fin && ini < p.inicio + p.duracion);
+  if (v) return ` Ojo: coincide con la visita a ${(prospecto(v.prospectoId) || {}).nombre || "un negocio"}.`;
+  const b = bloques().find(x => dias.indexOf(x.dia) >= 0 && x.ini < fin && ini < x.fin && !(x.txt === txt && x.ini === ini && x.fin === fin));
+  return b ? ` Ojo: coincide con ${b.txt}.` : "";
+}
+
+function guardarTarea(form) {
+  const f = new FormData(form), d = form.dataset;
+  const txt = String(f.get("txt") || "").trim();
+  const ini = aMin(f.get("ini")), fin = aMin(f.get("fin"));
+  if (!txt) { aviso("Falta qué tienes que hacer."); document.getElementById("tarea-txt").focus(); return; }
+  if (isNaN(ini) || isNaN(fin)) return aviso("Falta la hora de inicio o de fin.");
+  if (fin <= ini) return aviso("La hora de fin tiene que ser después de la de inicio.");
+  if (ini < START || fin > END) return aviso("El horario va de 07:00 a 23:00.");
+  const dias = f.getAll("dia").map(Number).sort((a, b) => a - b);
+  const plan = planDe(), lista = plan.placements.slice();
+  const tarea = (dia, extra) => ({ id: nuevoId(), tipo: "tarea", txt, dia, inicio: ini, duracion: fin - ini, ...extra });
+  const hora = `${fmt(ini)}–${fmt(fin)}`;
+  if (d.tipo === "nueva") {
+    if (!dias.length) return aviso("Elige al menos un día.");
+    const rep = f.get("repetir") || "semana";
+    location.hash = "#" + st.desde;
+    if (rep === "semana") guardarPlan(lista.concat(dias.map(dia => tarea(dia))));
+    else guardarRutina({ id: `${slug(txt)}-${nuevoId().slice(0, 4)}`, txt, dias, ini, fin, semanas: rep });
+    return aviso(`${txt} · ${hora}, ${rep === "semana" ? "solo esta semana" : REPETIR.find(x => x[0] === rep)[1].toLowerCase()}.` + choque(dias, ini, fin, txt));
+  }
+  if (d.tipo === "t") {
+    const dia = dias.length ? dias[0] : +d.dia;
+    location.hash = "#" + st.desde;
+    guardarPlan(lista.map(x => x.id === d.id ? { ...x, txt, dia, inicio: ini, duracion: fin - ini } : x));
+    return aviso(`${txt} · ${DIAS[dia].toLowerCase()} ${hora}, solo esta semana.` + choque([dia], ini, fin, txt));
+  }
+  const r = rutina().find(x => x.id === d.id);
+  if (!r) return;
+  if (f.get("alcance") === "siempre") {
+    if (!dias.length) return aviso("Elige al menos un día.");
+    location.hash = "#" + st.desde;
+    guardarRutina({ ...r, txt, dias, ini, fin, semanas: f.get("semanas") || r.semanas });
+    return aviso(`${txt} · ${hora}, todas las semanas.` + choque(dias, ini, fin, txt));
+  }
+  // Solo este día: se quita el bloque de la rutina esa semana y se pone una tarea en su lugar.
+  const dia = +d.dia;
+  location.hash = "#" + st.desde;
+  guardarPlan(lista.concat({ id: nuevoId(), tipo: "omitir", rutina: r.id, dia }, tarea(dia, { reemplaza: { rutina: r.id, dia } })));
+  aviso(`${txt} · ${DIAS[dia].toLowerCase()} ${hora}, solo esta semana.` + choque([dia], ini, fin, txt));
+}
+
+function quitarTarea(form, modo) {
+  const d = form.dataset, lista = planDe().placements;
+  if (modo === "tarea") {
+    const t = lista.find(x => x.id === d.id);
+    if (!t) return;
+    const rz = t.reemplaza;
+    location.hash = "#" + st.desde;
+    guardarPlan(lista.filter(x => x !== t && !(rz && x.tipo === "omitir" && x.rutina === rz.rutina && x.dia === rz.dia)));
+    return aviso(rz ? "Vuelve el horario de siempre." : `${t.txt}: borrada.`);
+  }
+  const r = rutina().find(x => x.id === d.id);
+  if (!r) return;
+  if (modo === "siempre") {
+    if (!confirm(`¿Quitar «${r.txt}» de todas las semanas?`)) return;
+    location.hash = "#" + st.desde;
+    borrarRutina(r.id);
+    return aviso(`${r.txt}: quitado de todas las semanas.`);
+  }
+  location.hash = "#" + st.desde;
+  guardarPlan(lista.concat({ id: nuevoId(), tipo: "omitir", rutina: r.id, dia: +d.dia }));
+  aviso(`${r.txt}: quitado solo el ${fechaDia(st.lunes, +d.dia)}. Puedes recuperarlo desde Semana.`);
+}
+
 // ---------- Manual: método común y dossier de cada negocio ----------
 
 const GRUPOS = [["venta", "Dossier por negocio"], ["metodo", "Método"], ["notas", "Notas y decisiones"]];
@@ -969,6 +1166,8 @@ app.addEventListener("change", e => {
   if (t.matches("[data-fecha]")) st.fechas.set(t.dataset.fecha, t.value);
   // Chips de categoría y motivos: se marcan con clase para navegadores sin :has().
   if (t.closest(".opciones")) Array.prototype.forEach.call(t.form.querySelectorAll(`input[name="${t.name}"]`), i => i.parentNode.classList.toggle("marcado", i.checked));
+  // Cambiar una tarea fija: días y semanas solo cuentan si el cambio es para todas las semanas.
+  if (t.name === "alcance") document.getElementById("solo-siempre").hidden = t.value !== "siempre";
   if (t.matches("[data-paso], [data-pasofecha]")) {
     const id = t.dataset.paso || t.dataset.pasofecha, p = prospecto(id);
     if (!p) return;
@@ -990,6 +1189,7 @@ app.addEventListener("change", e => {
 });
 
 app.addEventListener("submit", e => {
+  if (e.target.id === "form-tarea") { e.preventDefault(); return guardarTarea(e.target); }
   if (e.target.id !== "form-captar") return;
   e.preventDefault();
   guardarCaptado(e.target);
@@ -1058,6 +1258,12 @@ async function accion(b) {
     return;
   }
   if (a === "entrar") return enviarEnlace();
+  if (a === "tarea-quitar") return quitarTarea(b.form, b.dataset.modo);
+  if (a === "recuperar-rutina") {
+    const plan = planDe(), fuera = quitadosSinCambio(plan);
+    guardarPlan(plan.placements.filter(x => fuera.indexOf(x) < 0));
+    return aviso("Rutina recuperada para esta semana.");
+  }
 
   const p = prospecto(id);
   if (!p) return;
